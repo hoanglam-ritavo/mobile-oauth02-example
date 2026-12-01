@@ -7,7 +7,7 @@ import { AuthSession, type AuthDependencies } from "../src/services/auth-session
 import type { LoginCompletion, SessionGrant } from "../src/services/backend-service";
 import { ATTEMPT_KEY, SESSION_KEY, createSessionStorage } from "../src/services/session-storage";
 import { createNativeAuthSession as webSession } from "../src/services/auth-runtime.web";
-import { attempt, callback, completion, config, expoGoConfig, grant, now, pending, refreshExpiry, stored, user, verifier } from "./fixtures";
+import { attempt, callback, completing, completion, config, expoGoConfig, grant, now, pending, refreshExpiry, stored, user, verifier } from "./fixtures";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -72,11 +72,17 @@ test("persist attempt before opening B; valid callback logs in with only C's ref
     assert.deepEqual(JSON.parse(f.values.get(ATTEMPT_KEY)!), pending);
     return open(value);
   };
+  const complete = f.deps.backend.complete;
+  f.deps.backend.complete = async payload => {
+    assert.deepEqual(JSON.parse(f.values.get(ATTEMPT_KEY)!), completing);
+    return complete(payload);
+  };
   await f.session.login();
   assert.equal(f.session.state.status, "waiting");
   assert.equal(f.opened.length, 1);
   assert.equal(f.starts[0], createHash("sha256").update(verifier).digest("base64url"));
   assert.doesNotMatch(f.opened[0], new RegExp(verifier));
+  assert.equal(new URL(f.opened[0]).searchParams.get("attempt_expires_at"), String(Date.parse(pending.expiresAt)));
   await f.session.receiveCallback(callback);
   assert.deepEqual(f.completions, [completion]);
   assert.equal(f.session.state.status, "authenticated");
@@ -85,6 +91,38 @@ test("persist attempt before opening B; valid callback logs in with only C's ref
   assert.ok(!f.values.has(ATTEMPT_KEY));
   await f.session.authorized("/api/mobile/me");
   assert.deepEqual(f.requests, [grant.accessToken]);
+});
+
+test("Expo Go sends the stored deadline capped by the local attempt lifetime", async context => {
+  const f = fixture(context, new Map(), expoGoConfig);
+  const start = f.deps.backend.start;
+  f.deps.backend.start = async challenge => ({
+    ...await start(challenge),
+    expiresAt: new Date(now + 20 * 60_000).toISOString(),
+  });
+  await f.session.login();
+  const record = JSON.parse(f.values.get(ATTEMPT_KEY)!) as typeof pending;
+  assert.equal(record.expiresAt, pending.expiresAt);
+  assert.equal(new URL(f.opened[0]).searchParams.get("attempt_expires_at"), String(Date.parse(record.expiresAt)));
+});
+
+test("an attempt expiring during SecureStore write never opens B", async context => {
+  const f = fixture(context);
+  const start = f.deps.backend.start;
+  f.deps.backend.start = async challenge => ({
+    ...await start(challenge),
+    expiresAt: new Date(now + 1000).toISOString(),
+  });
+  const saveAttempt = f.deps.storage.saveAttempt;
+  f.deps.storage.saveAttempt = async value => {
+    await saveAttempt(value);
+    f.advance(1000);
+  };
+  await f.session.login();
+  assert.equal(f.session.state.status, "signedOut");
+  assert.match(f.session.state.error!, /hết hạn/);
+  assert.equal(f.opened.length, 0);
+  assert.ok(!f.values.has(ATTEMPT_KEY));
 });
 
 test("wrong state leaves pending attempt intact; concurrent and repeated callbacks complete once", async context => {
@@ -233,20 +271,166 @@ for (const patch of [{ backendOrigin: "https://other.example.invalid" }, { expir
   });
 }
 
-test("OS restart after callback processing cannot resume an in-memory completion", async context => {
+test("a saved callback can be resumed even if D closed before contacting C", async context => {
+  const f = fixture(context);
+  await f.session.login();
+  const saved = deferred<void>();
+  const proceed = deferred<void>();
+  const saveAttempt = f.deps.storage.saveAttempt;
+  f.deps.storage.saveAttempt = async value => {
+    await saveAttempt(value);
+    saved.resolve();
+    await proceed.promise;
+  };
+  const first = f.session.receiveCallback(callback);
+  await saved.promise;
+  assert.equal(f.completions.length, 0);
+
+  const restarted = fixture(context, new Map(f.values));
+  const disposeFirstSession = f.session.logout();
+  proceed.resolve();
+  await Promise.all([first, disposeFirstSession]);
+  assert.equal(f.completions.length, 0);
+  await restarted.session.verify();
+  assert.equal(restarted.session.state.status, "handoff");
+  assert.equal(restarted.completions.length, 0);
+  await restarted.session.retry();
+  assert.deepEqual(restarted.completions, [completion]);
+  assert.equal(restarted.session.state.status, "authenticated");
+});
+
+test("cold restart during completion requires an explicit retry with the same payload", async context => {
+  const f = fixture(context);
+  const sent = deferred<LoginCompletion>();
+  const response = deferred<SessionGrant>();
+  f.deps.backend.complete = payload => { sent.resolve(payload); return response.promise; };
+  const first = f.login();
+  assert.deepEqual(await sent.promise, completion);
+  assert.deepEqual(JSON.parse(f.values.get(ATTEMPT_KEY)!), completing);
+
+  const restarted = fixture(context, new Map(f.values));
+  await restarted.session.verify();
+  await restarted.session.receiveCallback(callback.replace(completion.code, "a-different-code"));
+  await restarted.session.verify();
+  assert.equal(restarted.session.state.status, "handoff");
+  assert.equal(restarted.completions.length, 0);
+  assert.equal(restarted.opened.length, 0);
+  assert.deepEqual(JSON.parse(restarted.values.get(ATTEMPT_KEY)!), completing);
+
+  await Promise.all([restarted.session.retry(), restarted.session.retry()]);
+  assert.deepEqual(restarted.completions, [completion]);
+  assert.equal(restarted.session.state.status, "authenticated");
+  assert.ok(!restarted.values.has(ATTEMPT_KEY));
+  response.resolve(grant);
+  await first;
+});
+
+test("cold restart after saving the session clears the attempt before restoring the session", async context => {
+  const f = fixture(context);
+  const clearing = deferred<void>();
+  const proceed = deferred<void>();
+  const clearAttempt = f.deps.storage.clearAttempt;
+  f.deps.storage.clearAttempt = async () => { clearing.resolve(); await proceed.promise; await clearAttempt(); };
+  const first = f.login();
+  await clearing.promise;
+  assert.equal(f.session.state.status, "loading");
+  assert.deepEqual(JSON.parse(f.values.get(SESSION_KEY)!), stored);
+  assert.deepEqual(JSON.parse(f.values.get(ATTEMPT_KEY)!), completing);
+
+  const restarted = fixture(context, new Map(f.values));
+  const refresh = restarted.deps.backend.refresh;
+  restarted.deps.backend.refresh = async token => {
+    assert.ok(!restarted.values.has(ATTEMPT_KEY));
+    return refresh(token);
+  };
+  await restarted.session.verify();
+  assert.equal(restarted.session.state.status, "authenticated");
+  assert.deepEqual(restarted.refreshes, [grant.refreshToken]);
+  assert.equal(restarted.completions.length, 0);
+
+  proceed.resolve();
+  await first;
+});
+
+test("restored completion preserves Retry-After", async context => {
+  const f = fixture(context);
+  f.deps.backend.complete = async () => { throw new ApiError(503, now + 15_000, "CAPACITY_EXCEEDED"); };
+  await f.login();
+  const restarted = fixture(context, new Map(f.values));
+  restarted.advance(14_999);
+  await restarted.session.verify();
+  await restarted.session.retry();
+  assert.equal(restarted.session.state.status, "handoff");
+  assert.equal(restarted.completions.length, 0);
+  restarted.advance(1);
+  await restarted.session.retry();
+  assert.deepEqual(restarted.completions, [completion]);
+  assert.equal(restarted.session.state.status, "authenticated");
+});
+
+test("original attempt expiry bounds completion across a restart", async context => {
   const f = fixture(context);
   f.deps.backend.complete = async () => { throw new TransportError(); };
-  await f.login();
-  assert.equal(f.session.state.status, "handoff");
-  assert.equal(f.values.size, 0);
-  const restarted = fixture(context, f.values);
-  await restarted.session.receiveCallback(callback);
+  await f.session.login();
+  f.advance(590_000);
+  await f.session.receiveCallback(callback);
+  assert.equal(JSON.parse(f.values.get(ATTEMPT_KEY)!).deadline, Date.parse(attempt.expiresAt));
+  const restarted = fixture(context, new Map(f.values));
+  restarted.advance(600_000);
+  await restarted.session.verify();
+  await restarted.session.retry();
   assert.equal(restarted.session.state.status, "signedOut");
+  assert.match(restarted.session.state.error!, /hết hạn/);
   assert.equal(restarted.completions.length, 0);
-  await restarted.session.login();
-  assert.equal(restarted.session.state.status, "waiting");
-  assert.equal(restarted.starts.length, 1);
-  assert.ok(restarted.values.has(ATTEMPT_KEY));
+  assert.equal(restarted.values.size, 0);
+});
+
+test("completion is discarded when the origin or callback changes", async context => {
+  for (const authConfig of [{ ...config, backendOrigin: "https://other.example.invalid" }, expoGoConfig]) {
+    const f = fixture(context, new Map([[ATTEMPT_KEY, JSON.stringify(completing)]]), authConfig);
+    await f.session.verify();
+    assert.equal(f.session.state.status, "signedOut");
+    assert.equal(f.completions.length, 0);
+    assert.equal(f.values.size, 0);
+  }
+});
+
+test("cancelling a restored completion clears its payload and allows a fresh login", async context => {
+  const f = fixture(context, new Map([[ATTEMPT_KEY, JSON.stringify(completing)]]));
+  await f.session.verify();
+  await f.session.logout();
+  assert.equal(f.session.state.status, "signedOut");
+  assert.equal(f.values.size, 0);
+  await f.session.login();
+  assert.equal(f.session.state.status, "waiting");
+  assert.equal(f.completions.length, 0);
+});
+
+test("a failure saving the callback clears the attempt before any exchange", async context => {
+  const f = fixture(context);
+  await f.session.login();
+  f.deps.storage.saveAttempt = async () => { throw new Error("unable to save"); };
+  await f.session.receiveCallback(callback);
+  assert.equal(f.session.state.status, "signedOut");
+  assert.match(f.session.state.error!, /Không thể lưu/);
+  assert.equal(f.completions.length, 0);
+  assert.equal(f.values.size, 0);
+});
+
+test("attempt cleanup failure after saving a session never publishes the grant", async context => {
+  const f = fixture(context);
+  const clear = f.deps.storage.clear;
+  f.deps.storage.clearAttempt = async () => { throw new Error("unable to delete"); };
+  f.deps.storage.clear = async () => { throw new Error("unable to delete"); };
+  await f.login();
+  assert.equal(f.session.state.status, "error");
+  assert.equal(f.session.state.user, null);
+  assert.deepEqual(f.closed, [grant.refreshToken]);
+  await f.session.login();
+  assert.equal(f.starts.length, 1);
+  f.deps.storage.clear = clear;
+  await f.session.logout();
+  assert.equal(f.values.size, 0);
 });
 
 for (const error of [new TransportError(), new ApiError(503, now + 15_000, "CAPACITY_EXCEEDED")]) {

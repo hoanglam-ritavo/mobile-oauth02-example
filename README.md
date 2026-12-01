@@ -8,10 +8,10 @@ Read [Architecture](ARCHITECTURE.md) for runtime behavior and [Agent guidance](A
 
 ## Flow
 
-1. D creates a PKCE challenge and asks C for a login attempt. It saves the pending attempt in SecureStore before opening B.
+1. D creates a PKCE challenge and asks C for a login attempt. It saves the pending attempt in SecureStore before opening B and sends the saved deadline on the link to B.
 2. B returns through the registered callback after handling sign-in and consent. If the user returns to D before signing in, or cancels in B during the authorization check, B verifies the callback with A before returning `error=access_denied` with the original `state`. Declining consent after sign-in also returns `access_denied` with the original `state`.
-3. D checks the callback URI and `state`. A matching cancellation clears the pending attempt in D and skips `POST /api/mobile/auth/session`. If the callback has a valid code, D sends it with the verifier to C. C exchanges the code, maps the Rita employee and returns a pair of C tokens.
-4. D stores the refresh token in SecureStore and keeps access and profile in memory. Requests go to C. Sign-out clears local credentials and requests revocation of the C session.
+3. D checks the callback URI and `state`. A matching cancellation clears the pending attempt in D and skips `POST /api/mobile/auth/session`. For a valid code, D saves the data needed to complete the attempt in SecureStore before sending the code and verifier to C. C exchanges the code, maps the Rita employee and returns a pair of C tokens.
+4. D stores the refresh token in SecureStore and removes the saved completion before showing Home. Access and profile stay in memory. Requests go to C. Sign-out clears local credentials and requests revocation of the C session.
 
 ## Configuration and native setup
 
@@ -25,8 +25,8 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 | Variable | Purpose |
 | --- | --- |
 | `EXPO_PUBLIC_APP_BACKEND_BASE_URL` | Device-reachable origin of C, e.g. `https://app.example.invalid`. Paths, credentials, queries and fragments are rejected. HTTPS is required in release. |
-| `EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL` | URL D opens to enter B's authorization screen. Defaults to `rita-id://oauth/authorize`. |
-| `EXPO_PUBLIC_RITA_CALLBACK_URI` | URL B opens to return the result to D. Defaults to `rita-partner-demo://redirect`. |
+| `EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL` | Native entry must be exactly `rita-id://oauth/authorize`, the default. Use the paired values below for Android Expo Go development. |
+| `EXPO_PUBLIC_RITA_CALLBACK_URI` | Native callback must be exactly `rita-partner-demo://redirect`, the default. Use the paired values below for Android Expo Go development. |
 
 C supplies the client ID and returns its configured callback as `redirectUri` from `POST /api/mobile/auth/attempts`. D checks that it exactly matches the configured callback before opening B.
 
@@ -59,15 +59,17 @@ If External Mobile reports that the configured `exp://` OAuth links require Andr
 
 ### Native OAuth handoff
 
+Update B on target devices before releasing this build of D. D sends `attempt_expires_at` in Unix epoch milliseconds on native and Android Expo Go authorize links. Older B builds reject the extra field. The new B accepts both forms of the link.
+
 D registers `rita-partner-demo` and the Android package and iOS bundle ID `com.kompact.ritapartnerdemo` in its native builds. The two-way OAuth handoff uses separately installed builds of B and D with their registered native schemes. Device acceptance requires a build of B with the `rita-id://oauth/authorize` route and consent screen. See [B's native authorization flow](../rita-id-app/ARCHITECTURE.md#partner-mobile-authorization). Restart Metro after updating public environment values. Generate native projects from the current manifest and lockfile in a clean working copy before building and installing D. Existing generated Android/iOS projects can retain former scheme, package, and plugin settings.
 
 ## Sessions and application requests
 
-A previously opened attempt can be restored on cold launch if the callback arrives before expiry. Only the first valid matching callback can claim it. Once D accepts a code, it clears the pending attempt from SecureStore and keeps the completion payload in memory. If D restarts after that removal finishes and before it saves a session, start a fresh login.
+A previously opened attempt can be restored on cold launch if the callback arrives before expiry. Only the first valid matching callback can claim it. If D restarts after saving the callback and before saving a session, select **Tiếp tục đăng nhập** to send the same completion to C, or **Hủy đăng nhập** to remove it. If both the completion and a valid session are stored after an interrupted write, D clears the completion and verifies the saved session.
 
 C preserves unused, unexpired attempts and valid sessions when it restarts with the same PostgreSQL database. If C stops during an exchange before recording the result, the attempt may require a fresh login once the exchange lease expires.
 
-D offers an explicit retry after an uncertain completion or a temporary C capacity rejection. D's retry deadline is the earlier of the original attempt expiry and 60 seconds after D accepts the matching code callback. C's replay window lasts 60 seconds from session issuance. After C restarts, retrying a recorded completion requires D to retain the payload, C to use the same `OAUTH_REPLAY_KEY`, and both windows to be open. Refresh rotates both tokens and uncertain refresh requires login again.
+D offers an explicit retry after an uncertain completion or a temporary C capacity rejection. D keeps any `Retry-After` across restarts. D's retry deadline is the earlier of the original attempt expiry and 60 seconds after D accepts the matching code callback. C's replay window lasts 60 seconds from session issuance. After C restarts, retrying a recorded completion requires C to use the same `OAUTH_REPLAY_KEY` and both windows to be open. Refresh rotates both tokens and uncertain refresh requires login again.
 
 Home displays name, email and the C user UUID. Private resources may use `useAuth().request('/api/mobile/me')` or other supported paths under `/api/mobile/`. Auth paths, encoded or foreign URLs, and automatic replay are excluded. See [session lifecycle and storage](ARCHITECTURE.md#session-lifecycle-and-storage).
 
@@ -92,6 +94,16 @@ node node_modules/expo/bin/cli export --platform android --platform ios --output
 Use a dedicated shell for these environment assignments. Exports exercise bundling. For UI acceptance check both themes, long names and emails, large system text, accessibility labels and sign-out on installed builds.
 
 ## Current verification status
+
+2026-12-01, authorize-link deadline and login theme fallback on base revision `746ae57` plus the working tree.
+
+- All 59 contract and session tests passed with Node's in-process runner after `npm test` hit sandbox `spawn EPERM`. Coverage includes the stored deadline on native and Expo Go links and expiry during a SecureStore write.
+- Application and test TypeScript passed. The theme hook selected the light palette for `null`, `undefined` and `light`, and the dark palette for `dark` with a mocked native color scheme. Installed-device and live OAuth verification remain pending.
+
+2026-12-01, native entry validation and completion recovery on base revision `746ae57` plus the working tree.
+
+- All 57 contract and session tests passed with Node's in-process runner after `npm test` hit sandbox `spawn EPERM`. Coverage includes exact native links, older stored attempts, explicit continuation after reopening D, persisted `Retry-After`, and cleanup around partial session writes.
+- Test TypeScript and `git diff --check` passed. Application TypeScript still reports the existing `TS2367` and `TS2538` errors in `src/hooks/use-theme.ts`. The checks used fictional profiles and mock native adapters. Installed-device and live OAuth verification remain pending.
 
 2026-11-25, cancellation and reentry regression against base revision `8ecc409`.
 
@@ -166,9 +178,10 @@ Install the B build with native authorization and the new D build and use the [c
 - Return to D using the return action on B's login screen while signed out. On Android, also test the system Back action.
 - Cancel in B during the signed-in authorization check and decline after consent appears. For each cancellation path, verify `access_denied` with the original `state`, cleared pending state in D, and an initial `/api/mobile/auth/attempts` request with no `/api/mobile/auth/session` request to C. Confirm a fresh login can start.
 - Return to D, cancel there and start a fresh attempt while B still holds the previous request. Verify B continues with the new state and D leaves the new attempt waiting if a callback for the previous state arrives.
-- Verify warm and cold callbacks while D still has the pending attempt. Restart D after it has cleared the pending attempt from SecureStore and before it saves a session. Verify a fresh login is required.
+- Check an attempt that expires during Rita login or consent. B must stop the authorization and avoid opening D with a late result.
+- Verify warm and cold callbacks while D still has the pending attempt. Restart D after it has saved the completion and before it saves a session. Verify that opening D leaves the attempt waiting for a tap on **Tiếp tục đăng nhập**, then confirm the same submission can finish within the deadline. Also verify cancellation and expiry after restart.
 - Restart C with the same PostgreSQL database and `OAUTH_REPLAY_KEY` after `POST /api/mobile/auth/attempts` and before the first `POST /api/mobile/auth/session`. Verify the unused, unexpired attempt completes normally.
-- With the same C restart configuration, verify that D can retry a recorded completion while it stays open and both windows are active. Verify a valid session can call `/me` and refresh with the same C user ID after C restarts.
+- With the same C restart configuration, verify that D can explicitly retry a recorded completion while both windows are active, including after reopening D. Verify a valid session can call `/me` and refresh with the same C user ID after C restarts.
 - Check duplicate callbacks, B absent and logout.
 
 ## Historical documentation

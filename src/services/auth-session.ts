@@ -2,7 +2,6 @@ import type { AuthConfig } from "../constants/config";
 import { ApiError, ContractError, TransportError } from "./auth-service";
 import type {
   BackendApi,
-  LoginCompletion,
   PrivateRequest,
   SessionGrant,
   UserProfile,
@@ -10,8 +9,9 @@ import type {
 import { authorizeUrl, readCallback } from "./oauth-flow";
 import type {
   SessionStorage,
-  StoredAttempt,
+  StoredCompletion,
   StoredSession,
+  StoredWaitingAttempt,
 } from "./session-storage";
 
 export interface AuthState {
@@ -41,16 +41,12 @@ export interface AuthDependencies {
   now?: () => number;
 }
 type Access = { token: string; expiresAt: number };
-type Completion = {
-  payload: LoginCompletion;
-  deadline: number;
-  retryAt: number;
-};
-
 class Superseded extends Error {}
 class StorageFailure extends Error {}
+const completionLifetime = 60_000;
 const expiredLogin = "Yêu cầu đăng nhập đã hết hạn. Vui lòng bắt đầu lại.";
 const expiredSession = "Phiên đã kết thúc. Vui lòng đăng nhập lại.";
+const saveLoginFailed = "Không thể lưu dữ liệu đăng nhập trên thiết bị. Vui lòng bắt đầu lại.";
 const cleanupFailed =
   "Chưa thể xóa dữ liệu đăng nhập trên thiết bị. Vui lòng thử lại.";
 
@@ -63,8 +59,8 @@ export class AuthSession {
   private initializing?: Promise<void>;
   private starting = false;
   private transferring = false;
-  private waiting?: StoredAttempt;
-  private completion?: Completion;
+  private waiting?: StoredWaitingAttempt;
+  private completion?: StoredCompletion;
   private stored?: StoredSession;
   private access?: Access;
   private refreshInFlight?: Promise<Access>;
@@ -180,33 +176,41 @@ export class AuthSession {
         let stored = await this.deps.storage.loadSession();
         let attempt = await this.deps.storage.loadAttempt();
         this.current(epoch);
+        const now = this.now();
+        let message: string | null = null;
         if (
           stored &&
           (stored.backendOrigin !== this.deps.config.backendOrigin ||
-            Date.parse(stored.refreshExpiresAt) <= this.now())
+            Date.parse(stored.refreshExpiresAt) <= now)
         ) {
           await this.deps.storage.clear();
           stored = null;
           attempt = null;
-        } else if (
-          attempt &&
-          (stored ||
-            attempt.backendOrigin !== this.deps.config.backendOrigin ||
-            attempt.callbackUri !== this.deps.config.callbackUri ||
-            Date.parse(attempt.expiresAt) <= this.now())
-        ) {
-          await this.deps.storage.clearAttempt();
-          attempt = null;
+        } else if (attempt) {
+          const matchesConfig = attempt.backendOrigin === this.deps.config.backendOrigin &&
+            attempt.callbackUri === this.deps.config.callbackUri;
+          const deadline = attempt.phase === "completing" ? attempt.deadline : Date.parse(attempt.expiresAt);
+          if (stored || !matchesConfig || deadline <= now) {
+            if (!stored && matchesConfig && attempt.phase === "completing" && deadline <= now) {
+              message = expiredLogin;
+            }
+            await this.deps.storage.clearAttempt();
+            attempt = null;
+          }
         }
         this.current(epoch);
         this.stored = stored ?? undefined;
-        this.waiting = attempt ?? undefined;
         this.initialized = true;
-        if (attempt) {
+        if (attempt?.phase === "waiting") {
+          this.waiting = attempt;
           this.watchDeadline(Date.parse(attempt.expiresAt));
           this.emit("waiting");
+        } else if (attempt?.phase === "completing") {
+          this.completion = attempt;
+          this.watchDeadline(attempt.deadline);
+          this.emit("handoff", null, "Bạn có thể tiếp tục lượt đăng nhập trước đó.");
         } else if (!stored) {
-          this.emit("signedOut");
+          this.emit("signedOut", null, message);
         }
       });
     } catch (error) {
@@ -231,7 +235,7 @@ export class AuthSession {
     const epoch = ++this.epoch;
     this.starting = true;
     this.emit("loading");
-    let attempt: StoredAttempt | undefined;
+    let attempt: StoredWaitingAttempt | undefined;
     try {
       const verifier = this.deps.verifier();
       const challenge = await this.deps.challenge(verifier);
@@ -244,8 +248,9 @@ export class AuthSession {
         now + 10 * 60_000,
       );
       if (!(deadline > now)) throw new ContractError();
-      const record: StoredAttempt = {
-        version: 2,
+      const record: StoredWaitingAttempt = {
+        version: 3,
+        phase: "waiting",
         attemptId: result.attemptId,
         state: result.state,
         verifier,
@@ -254,15 +259,18 @@ export class AuthSession {
         callbackUri: result.redirectUri,
       };
       await this.write(epoch, () => this.deps.storage.saveAttempt(record));
+      if (this.now() >= deadline) {
+        await this.reset(expiredLogin);
+        return;
+      }
       attempt = record;
       this.waiting = record;
       this.watchDeadline(deadline);
       this.emit("waiting");
       await this.deps.links.open(
-        authorizeUrl(this.deps.config.authorizeUrl, result, challenge),
+        authorizeUrl(this.deps.config.authorizeUrl, result, challenge, deadline),
       );
     } catch (error) {
-      console.log("Login failed:", error);
       if (epoch !== this.epoch || (attempt && this.waiting !== attempt)) return;
       if (attempt)
         await this.reset(
@@ -299,45 +307,44 @@ export class AuthSession {
     this.stopTimer();
     this.emit("loading");
     try {
-      await this.write(epoch, this.deps.storage.clearAttempt);
       if (result.kind === "cancelled") {
+        await this.write(epoch, this.deps.storage.clearAttempt);
         this.emit("cancelled", null, "Đăng nhập đã được hủy.");
         return;
       }
       const deadline = Math.min(
         Date.parse(attempt.expiresAt),
-        receivedAt + 60_000,
+        receivedAt + completionLifetime,
       );
-      this.completion = {
-        payload: {
-          attemptId: attempt.attemptId,
-          state: attempt.state,
-          code: result.code,
-          codeVerifier: attempt.verifier,
-        },
+      const completion: StoredCompletion = {
+        ...attempt,
+        phase: "completing",
+        code: result.code,
         deadline,
         retryAt: 0,
       };
+      await this.write(epoch, () => this.deps.storage.saveAttempt(completion));
+      this.completion = completion;
       this.watchDeadline(deadline);
       await this.transfer();
     } catch {
-      if (epoch === this.epoch)
-        await this.reset("Không thể dọn giao dịch đăng nhập trên thiết bị.");
+      if (epoch === this.epoch) {
+        await this.reset(result.kind === "cancelled"
+          ? "Không thể dọn giao dịch đăng nhập trên thiết bị."
+          : saveLoginFailed);
+      }
     }
   }
 
   private async transfer() {
     const completion = this.completion;
-    if (
-      !completion ||
-      this.transferring ||
-      this.resetting ||
-      (await this.expireLogin()) ||
-      this.completion !== completion ||
-      this.transferring
-    )
+    if (!completion || this.resetting || this.transferring) return;
+    const now = this.now();
+    if (now >= completion.deadline) {
+      await this.reset(expiredLogin);
       return;
-    if (this.now() < completion.retryAt) {
+    }
+    if (now < completion.retryAt) {
       this.emit("handoff", null, "Dịch vụ đang bận. Vui lòng thử lại sau.");
       return;
     }
@@ -346,7 +353,9 @@ export class AuthSession {
     this.emit("loading");
     let issued: SessionGrant | undefined;
     try {
-      issued = await this.deps.backend.complete(completion.payload);
+      this.current(epoch);
+      const { attemptId, state, code, verifier } = completion;
+      issued = await this.deps.backend.complete({ attemptId, state, code, codeVerifier: verifier });
       this.current(epoch);
       if (this.now() >= completion.deadline) {
         await this.reset(expiredLogin);
@@ -364,15 +373,9 @@ export class AuthSession {
         error instanceof TransportError ||
         (error instanceof ApiError && error.code === "CAPACITY_EXCEEDED")
       ) {
-        completion.retryAt =
-          error instanceof ApiError
-            ? Math.min(error.retryAt, completion.deadline)
-            : 0;
-        this.emit(
-          "handoff",
-          null,
-          "Chưa thể hoàn tất đăng nhập. Bạn có thể thử lại.",
-        );
+        await this.deferCompletion(completion, error instanceof ApiError ? error.retryAt : 0, epoch);
+      } else if (error instanceof StorageFailure) {
+        await this.reset(saveLoginFailed);
       } else {
         const message =
           error instanceof ApiError && error.code === "RITA_ACCOUNT_INELIGIBLE"
@@ -386,10 +389,27 @@ export class AuthSession {
     }
   }
 
+  private async deferCompletion(completion: StoredCompletion, retryAt: number, epoch: number) {
+    const deadline = completion.deadline;
+    const nextRetryAt = Math.max(0, Math.min(retryAt, deadline));
+    try {
+      if (nextRetryAt !== completion.retryAt) {
+        const updated = { ...completion, retryAt: nextRetryAt };
+        await this.write(epoch, () => this.deps.storage.saveAttempt(updated));
+        this.completion = updated;
+      }
+      if (!(await this.expireLogin()) && epoch === this.epoch) {
+        this.emit("handoff", null, "Chưa thể hoàn tất đăng nhập. Bạn có thể thử lại.");
+      }
+    } catch {
+      if (epoch === this.epoch) await this.reset(saveLoginFailed);
+    }
+  }
+
   private async commit(
     grant: SessionGrant,
     epoch: number,
-    deadline = Infinity,
+    completionDeadline?: number,
   ): Promise<Access> {
     const access = {
       token: grant.accessToken,
@@ -413,7 +433,10 @@ export class AuthSession {
       backendOrigin: this.deps.config.backendOrigin,
     };
     await this.write(epoch, () => this.deps.storage.saveSession(stored));
-    if (access.expiresAt <= this.now() || deadline <= this.now())
+    if (completionDeadline !== undefined) {
+      await this.write(epoch, this.deps.storage.clearAttempt);
+    }
+    if (access.expiresAt <= this.now() || (completionDeadline ?? Infinity) <= this.now())
       throw new ContractError();
     this.stored = stored;
     this.access = access;

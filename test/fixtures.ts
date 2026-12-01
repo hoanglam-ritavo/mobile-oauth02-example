@@ -1,6 +1,6 @@
 import { readAuthConfig, RITA_CALLBACK_URI } from "../src/constants/config";
 import type { LoginAttempt, SessionGrant } from "../src/services/backend-service";
-import type { StoredAttempt, StoredSession } from "../src/services/session-storage";
+import type { StoredCompletion, StoredSession, StoredWaitingAttempt } from "../src/services/session-storage";
 
 export const config = readAuthConfig({ EXPO_PUBLIC_APP_BACKEND_BASE_URL: "https://app.example.invalid" });
 export const expoGoConfig = readAuthConfig({
@@ -21,11 +21,14 @@ export const attempt: LoginAttempt = {
   clientId: "confidential-client-id", redirectUri: RITA_CALLBACK_URI, scope: "openid profile email",
 };
 export const callback = RITA_CALLBACK_URI + "?state=" + attempt.state + "&code=" + code;
-export const pending: StoredAttempt = {
-  version: 2, attemptId: attempt.attemptId, state: attempt.state, verifier,
+export const pending: StoredWaitingAttempt = {
+  version: 3, phase: "waiting", attemptId: attempt.attemptId, state: attempt.state, verifier,
   expiresAt: attempt.expiresAt, backendOrigin: config.backendOrigin, callbackUri: config.callbackUri,
 };
 export const completion = { attemptId: attempt.attemptId, state: attempt.state, code, codeVerifier: verifier };
+export const completing: StoredCompletion = {
+  ...pending, phase: "completing", code, deadline: now + 60_000, retryAt: 0,
+};
 export const grant: SessionGrant = {
   accessToken: "a".repeat(43), accessExpiresAt: accessExpiry,
   refreshToken: "r".repeat(43), refreshExpiresAt: refreshExpiry, user,

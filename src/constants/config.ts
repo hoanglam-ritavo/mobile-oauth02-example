@@ -71,16 +71,15 @@ export function readAuthConfig(
   const authorizeUrl =
     env.EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL ?? defaultAuthorizeUrl;
   const callbackUri = env.EXPO_PUBLIC_RITA_CALLBACK_URI ?? RITA_CALLBACK_URI;
-  const isNativeAuthorizeUrl =
-    /^rita-id:\/\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)+$/.test(authorizeUrl);
-  const nativePair = isNativeAuthorizeUrl && callbackUri === RITA_CALLBACK_URI;
+  const nativePair = authorizeUrl === defaultAuthorizeUrl && callbackUri === RITA_CALLBACK_URI;
   const expoGoPair =
     isExpoGoLink(authorizeUrl, "oauth/authorize") &&
     isExpoGoLink(callbackUri, "redirect");
 
   if (!nativePair && !expoGoPair) {
     throw new Error(
-      "Configure EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL and EXPO_PUBLIC_RITA_CALLBACK_URI as a matching native pair or an Android Expo Go development pair.",
+      "Configure EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL and EXPO_PUBLIC_RITA_CALLBACK_URI as the matching native pair (" +
+        defaultAuthorizeUrl + " and " + RITA_CALLBACK_URI + ") or an Android Expo Go development pair.",
     );
   }
   if (expoGoPair && (!development || !androidExpoGo)) {

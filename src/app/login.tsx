@@ -88,7 +88,7 @@ export default function LoginScreen() {
                 {status === "waiting"
                   ? "Đang chờ Rita Võ ID"
                   : status === "handoff"
-                    ? "Thử lại kết nối"
+                    ? "Tiếp tục đăng nhập"
                     : status === "unverified"
                       ? "Thử xác minh phiên"
                       : status === "error" && configured

@@ -8,7 +8,7 @@ import { createBackendApi } from "../src/services/backend-service";
 import { authorizeUrl, base64Url, readCallback, randomHex } from "../src/services/oauth-flow";
 import { ATTEMPT_KEY, createSessionStorage, SESSION_KEY } from "../src/services/session-storage";
 import { redirectSystemPath } from "../src/app/+native-intent";
-import { attempt, callback, code, completion, config, expoGoConfig, grant, pending, refreshExpiry, stored, user } from "./fixtures";
+import { attempt, callback, code, completing, completion, config, expoGoConfig, grant, pending, refreshExpiry, stored, user } from "./fixtures";
 
 const env = { EXPO_PUBLIC_APP_BACKEND_BASE_URL: config.backendOrigin };
 
@@ -20,8 +20,14 @@ test("public config requires a backend origin and only allows app links for B", 
   }
   assert.throws(() => readAuthConfig({ EXPO_PUBLIC_APP_BACKEND_BASE_URL: "http://localhost:3005" }));
   assert.doesNotThrow(() => readAuthConfig({ EXPO_PUBLIC_APP_BACKEND_BASE_URL: "http://10.0.2.2:3005" }, true));
+  assert.deepEqual(readAuthConfig({
+    ...env, EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL: "rita-id://oauth/authorize",
+    EXPO_PUBLIC_RITA_CALLBACK_URI: "rita-partner-demo://redirect",
+  }), config);
   for (const link of ["https://host/oauth/authorize", "other-app://oauth/authorize", "rita-id://oauth",
-    "rita-id://oauth/authorize?state=x", "rita-id://oauth/../authorize", "rita-id://user@oauth/authorize"]) {
+    "rita-id://oauth/return", "rita-id://other/authorize", "rita-id://oauth/authorize/next",
+    "rita-id://OAuth/authorize", "rita-id://oauth/authorize?state=x", "rita-id://oauth/../authorize",
+    "rita-id://user@oauth/authorize"]) {
     assert.throws(() => readAuthConfig({ ...env, EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL: link }));
   }
 });
@@ -54,8 +60,8 @@ test("a mixed native and Expo Go pair raises a URI configuration error even outs
     { EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL: expoGoConfig.authorizeUrl },
     { EXPO_PUBLIC_RITA_CALLBACK_URI: expoGoConfig.callbackUri },
   ]) {
-    assert.throws(() => readAuthConfig({ ...env, ...variable }, true, true), /as a matching native pair/);
-    assert.throws(() => readAuthConfig({ ...env, ...variable }), /as a matching native pair/);
+    assert.throws(() => readAuthConfig({ ...env, ...variable }, true, true), /as the matching native pair/);
+    assert.throws(() => readAuthConfig({ ...env, ...variable }), /as the matching native pair/);
   }
 });
 
@@ -96,18 +102,20 @@ test("partner identity and callback match the native app registration", () => {
   assert.equal(RITA_CALLBACK_URI, appConfig.expo.scheme + "://redirect");
 });
 
-test("Rita app link carries only C's authorization parameters and PKCE challenge", () => {
+test("Rita app link carries the authorization parameters, PKCE challenge and attempt deadline", () => {
   const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
   const challenge = base64Url(createHash("sha256").update(verifier).digest("base64"));
   assert.equal(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
   assert.equal(randomHex(new Uint8Array(32)).length, 64);
-  const url = new URL(authorizeUrl(config.authorizeUrl, attempt, challenge));
+  const deadline = Date.parse(attempt.expiresAt);
+  const url = new URL(authorizeUrl(config.authorizeUrl, attempt, challenge, deadline));
   assert.equal(url.protocol, "rita-id:");
   assert.equal(url.host, "oauth");
   assert.equal(url.pathname, "/authorize");
   assert.deepEqual(Object.fromEntries(url.searchParams), {
     client_id: attempt.clientId, redirect_uri: RITA_CALLBACK_URI, scope: attempt.scope,
     state: attempt.state, response_type: "code", code_challenge: challenge, code_challenge_method: "S256",
+    attempt_expires_at: String(deadline),
   });
 });
 
@@ -236,16 +244,38 @@ test("SecureStore has separate allowlists and migrates credentials from the prev
   await storage.saveAttempt({ ...pending, ...{ code } });
   assert.deepEqual(await storage.loadSession(), stored);
   assert.deepEqual(await storage.loadAttempt(), pending);
-  const { callbackUri: _, ...legacyAttempt } = pending;
-  values.set(ATTEMPT_KEY, JSON.stringify({ ...legacyAttempt, version: 1 }));
-  assert.deepEqual(await storage.loadAttempt(), pending);
   assert.doesNotMatch(values.get(SESSION_KEY)!, /accessToken|example.invalid.*test/);
   assert.doesNotMatch(values.get(ATTEMPT_KEY)!, /example-code/);
+  const { callbackUri: _callbackUri, phase: _phase, ...legacyAttempt } = pending;
+  values.set(ATTEMPT_KEY, JSON.stringify({ ...legacyAttempt, version: 1 }));
+  assert.deepEqual(await storage.loadAttempt(), pending);
+  values.set(ATTEMPT_KEY, JSON.stringify({ ...legacyAttempt, version: 2, callbackUri: expoGoConfig.callbackUri }));
+  assert.deepEqual(await storage.loadAttempt(), { ...pending, callbackUri: expoGoConfig.callbackUri });
   values.set(SESSION_KEY, JSON.stringify({ ...stored, version: 2 }));
   values.set(ATTEMPT_KEY, JSON.stringify({ ...pending, verifier: "" }));
   assert.equal(await storage.loadSession(), null);
   assert.equal(await storage.loadAttempt(), null);
   assert.equal(values.size, 0);
+});
+
+test("SecureStore allowlists completion fields and deletes invalid records", async () => {
+  const values = new Map<string, string>();
+  const storage = createSessionStorage({
+    getItemAsync: async key => values.get(key) ?? null,
+    setItemAsync: async (key, value) => { values.set(key, value); },
+    deleteItemAsync: async key => { values.delete(key); },
+  });
+  await storage.saveAttempt({ ...completing, ...{ grant, callback } });
+  assert.deepEqual(JSON.parse(values.get(ATTEMPT_KEY)!), completing);
+  assert.deepEqual(await storage.loadAttempt(), completing);
+  for (const patch of [
+    { phase: "unknown" }, { code: "bad code" }, { deadline: Date.parse(pending.expiresAt) + 1 },
+    { retryAt: -1 }, { retryAt: completing.deadline + 1 },
+  ]) {
+    values.set(ATTEMPT_KEY, JSON.stringify({ ...completing, ...patch }));
+    assert.equal(await storage.loadAttempt(), null);
+    assert.equal(values.size, 0);
+  }
 });
 
 test("cleanup attempts every key even when a deletion fails", async () => {

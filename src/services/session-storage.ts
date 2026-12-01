@@ -1,6 +1,6 @@
 import { isExpoGoLink, RITA_CALLBACK_URI } from "../constants/config";
 import { isExpiry, isRecord, isToken, isUuid } from "./auth-service";
-import { isVerifier } from "./oauth-flow";
+import { isAuthorizationCode, isVerifier } from "./oauth-flow";
 
 export interface StoredSession {
   version: 3;
@@ -9,8 +9,8 @@ export interface StoredSession {
   refreshExpiresAt: string;
   backendOrigin: string;
 }
-export interface StoredAttempt {
-  version: 2;
+interface AttemptFields {
+  version: 3;
   attemptId: string;
   state: string;
   verifier: string;
@@ -18,6 +18,16 @@ export interface StoredAttempt {
   backendOrigin: string;
   callbackUri: string;
 }
+export interface StoredWaitingAttempt extends AttemptFields {
+  phase: "waiting";
+}
+export interface StoredCompletion extends AttemptFields {
+  phase: "completing";
+  code: string;
+  deadline: number;
+  retryAt: number;
+}
+export type StoredAttempt = StoredWaitingAttempt | StoredCompletion;
 export interface KeyStorage {
   getItemAsync(key: string): Promise<string | null>;
   setItemAsync(key: string, value: string): Promise<void>;
@@ -72,16 +82,30 @@ export function createSessionStorage(storage: KeyStorage) {
       return storage.setItemAsync(SESSION_KEY, JSON.stringify({ version: 3, refreshToken, userId, refreshExpiresAt, backendOrigin }));
     },
     loadAttempt: () => load<StoredAttempt>(ATTEMPT_KEY, data => {
-      if (!isRecord(data) || (data.version !== 1 && data.version !== 2) || !isUuid(data.attemptId) || !isToken(data.state) ||
+      if (!isRecord(data) || (data.version !== 1 && data.version !== 2 && data.version !== 3) ||
+          !isUuid(data.attemptId) || !isToken(data.state) ||
           !isVerifier(data.verifier) || !isExpiry(data.expiresAt) || !isOrigin(data.backendOrigin)) return null;
       const callbackUri = data.version === 1 ? RITA_CALLBACK_URI : data.callbackUri;
       if (typeof callbackUri !== "string" ||
           (callbackUri !== RITA_CALLBACK_URI && !isExpoGoLink(callbackUri, "redirect"))) return null;
       const { attemptId, state, verifier, expiresAt, backendOrigin } = data;
-      return { version: 2, attemptId, state, verifier, expiresAt, backendOrigin, callbackUri };
+      const fields: AttemptFields = { version: 3, attemptId, state, verifier, expiresAt, backendOrigin, callbackUri };
+      if (data.version !== 3 || data.phase === "waiting") return { ...fields, phase: "waiting" };
+      const { code, deadline, retryAt } = data;
+      if (data.phase !== "completing" || !isAuthorizationCode(code) ||
+          typeof deadline !== "number" || !Number.isSafeInteger(deadline) ||
+          deadline <= 0 || deadline > Date.parse(expiresAt) ||
+          typeof retryAt !== "number" || !Number.isSafeInteger(retryAt) ||
+          retryAt < 0 || retryAt > deadline) return null;
+      return { ...fields, phase: "completing", code, deadline, retryAt };
     }),
-    saveAttempt({ attemptId, state, verifier, expiresAt, backendOrigin, callbackUri }: StoredAttempt) {
-      return storage.setItemAsync(ATTEMPT_KEY, JSON.stringify({ version: 2, attemptId, state, verifier, expiresAt, backendOrigin, callbackUri }));
+    saveAttempt(attempt: StoredAttempt) {
+      const { phase, attemptId, state, verifier, expiresAt, backendOrigin, callbackUri } = attempt;
+      const fields = { version: 3, phase, attemptId, state, verifier, expiresAt, backendOrigin, callbackUri };
+      const data = phase === "completing"
+        ? { ...fields, code: attempt.code, deadline: attempt.deadline, retryAt: attempt.retryAt }
+        : fields;
+      return storage.setItemAsync(ATTEMPT_KEY, JSON.stringify(data));
     },
     clearAttempt: () => storage.deleteItemAsync(ATTEMPT_KEY),
     clear: () => remove([SESSION_KEY, ATTEMPT_KEY, ...LEGACY_KEYS]),

@@ -3,10 +3,14 @@ import type { LoginAttempt } from "./backend-service";
 export const isVerifier = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9._~-]{43,128}$/.test(value);
 
-export function authorizeUrl(entry: string, attempt: LoginAttempt, challenge: string): string {
+export const isAuthorizationCode = (value: unknown): value is string =>
+  typeof value === "string" && /^[\x21-\x7e]{1,512}$/.test(value);
+
+export function authorizeUrl(entry: string, attempt: LoginAttempt, challenge: string, expiresAt: number): string {
   const query = new URLSearchParams({
     client_id: attempt.clientId, redirect_uri: attempt.redirectUri, scope: attempt.scope,
     state: attempt.state, response_type: "code", code_challenge: challenge, code_challenge_method: "S256",
+    attempt_expires_at: String(expiresAt),
   });
   return entry + "?" + query.toString();
 }
@@ -36,7 +40,7 @@ export function readCallback(value: string, state: string, callbackUri: string):
   if (error !== undefined) {
     return code === undefined && /^[a-z_]{1,64}$/.test(error) ? { kind: "cancelled" } : null;
   }
-  return code && /^[\x21-\x7e]{1,512}$/.test(code) ? { kind: "code", code } : null;
+  return isAuthorizationCode(code) ? { kind: "code", code } : null;
 }
 
 export const base64Url = (value: string) => value.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

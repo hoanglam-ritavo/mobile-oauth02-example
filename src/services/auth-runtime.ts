@@ -1,4 +1,5 @@
 import { isRunningInExpoGo } from "expo";
+import Constants from "expo-constants";
 import * as Crypto from "expo-crypto";
 import * as Linking from "expo-linking";
 import * as SecureStore from "expo-secure-store";
@@ -10,7 +11,12 @@ import { base64Url, randomHex } from "./oauth-flow";
 import { createSessionStorage } from "./session-storage";
 
 export function createNativeAuthSession() {
-  const config = getAuthConfig(Platform.OS === "android" && isRunningInExpoGo());
+  const onAndroid = Platform.OS === "android";
+  const previewHttpOrigin: unknown = Constants.expoConfig?.extra?.androidPreviewHttpOrigin;
+  const config = getAuthConfig(
+    onAndroid && isRunningInExpoGo(),
+    onAndroid && typeof previewHttpOrigin === "string" ? previewHttpOrigin : undefined,
+  );
   return new AuthSession({
     config,
     backend: createBackendApi(config),

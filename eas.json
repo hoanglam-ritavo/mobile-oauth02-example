@@ -15,6 +15,7 @@
       "android": {
         "buildType": "apk",
         "env": {
+          "RITA_ANDROID_PREVIEW_HTTP": "1",
           "EXPO_PUBLIC_APP_BACKEND_BASE_URL": "http://172.16.6.209:3005",
           "EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL": "rita-id://oauth/authorize",
           "EXPO_PUBLIC_RITA_CALLBACK_URI": "rita-partner-demo://redirect"

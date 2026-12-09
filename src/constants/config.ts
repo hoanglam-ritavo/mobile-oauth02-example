@@ -42,11 +42,12 @@ export function readAuthConfig(
   env: Record<string, string | undefined>,
   development = false,
   androidExpoGo = false,
+  androidPreviewHttpOrigin?: string,
 ): AuthConfig {
   const value = env.EXPO_PUBLIC_APP_BACKEND_BASE_URL;
   const invalidOrigin = () =>
     new Error(
-      "Configure EXPO_PUBLIC_APP_BACKEND_BASE_URL as an HTTP(S) origin. HTTPS is required in release builds.",
+      "Configure EXPO_PUBLIC_APP_BACKEND_BASE_URL as an HTTP(S) origin. Release builds require HTTPS unless configured for the Android LAN demo.",
     );
   if (
     !value ||
@@ -64,7 +65,7 @@ export function readAuthConfig(
     origin.username ||
     origin.password ||
     origin.pathname !== "/" ||
-    (!development && origin.protocol !== "https:")
+    (!development && origin.protocol !== "https:" && value !== androidPreviewHttpOrigin)
   )
     throw invalidOrigin();
 
@@ -88,7 +89,7 @@ export function readAuthConfig(
   return { backendOrigin: origin.origin, authorizeUrl, callbackUri };
 }
 
-export function getAuthConfig(androidExpoGo: boolean): AuthConfig {
+export function getAuthConfig(androidExpoGo: boolean, androidPreviewHttpOrigin?: string): AuthConfig {
   return readAuthConfig(
     {
       EXPO_PUBLIC_APP_BACKEND_BASE_URL:
@@ -99,5 +100,6 @@ export function getAuthConfig(androidExpoGo: boolean): AuthConfig {
     },
     __DEV__,
     androidExpoGo,
+    androidPreviewHttpOrigin,
   );
 }

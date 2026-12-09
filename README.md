@@ -24,7 +24,7 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 
 | Variable | Purpose |
 | --- | --- |
-| `EXPO_PUBLIC_APP_BACKEND_BASE_URL` | Device-reachable origin of C, e.g. `https://app.example.invalid`. Paths, credentials, queries and fragments are rejected. HTTPS is required in release. |
+| `EXPO_PUBLIC_APP_BACKEND_BASE_URL` | Device-reachable origin of C, e.g. `https://app.example.invalid`. Paths, credentials, queries and fragments are rejected. HTTPS is required in release except for the Android LAN preview below. |
 | `EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL` | Native entry must be exactly `rita-id://oauth/authorize`, the default. Use the paired values below for Android Expo Go development. |
 | `EXPO_PUBLIC_RITA_CALLBACK_URI` | Native callback must be exactly `rita-partner-demo://redirect`, the default. Use the paired values below for Android Expo Go development. |
 
@@ -32,7 +32,13 @@ C supplies the client ID and returns its configured callback as `redirectUri` fr
 
 For native builds, register `rita-partner-demo://redirect` for C's confidential OAuth client in A and set the same value as `RITA_REDIRECT_URI` in C. Keep `client_secret` in C. All `EXPO_PUBLIC_*` values are public bundle values.
 
-Start C using its [README](../mobile-oauth02-example-backend/README.md). C defaults to port 3005. Android emulator development can point to `http://10.0.2.2:3005`. For a physical device, configure a reachable origin. A localhost address on the phone refers to the phone itself. Use HTTPS for a release and keep development services scoped to a controlled network.
+Start C using its [README](../mobile-oauth02-example-backend/README.md). C defaults to port 3005. Android emulator development can point to `http://10.0.2.2:3005`. For a physical device, configure a reachable origin. A localhost address on the phone refers to the phone itself. Keep development services scoped to a controlled network.
+
+### Android LAN preview APK
+
+Run `npm run build:android:apk` from a clean working copy to build the internal EAS Android `preview` APK. That profile sets `RITA_ANDROID_PREVIEW_HTTP=1` and uses the literal origin `http://172.16.6.209:3005`. Expo prebuild generates the native HTTP permission for that IP, and the app validates the full origin including the port.
+
+Install the APK and the native Rita ID app on an emulator or device that can reach port 3005 on that IP. Use demo accounts on the controlled LAN because HTTP carries session credentials without encryption. To turn off the exception, remove the flag, configure a reachable HTTPS origin, and rebuild the APK.
 
 ### Expo Go preview
 
@@ -94,6 +100,12 @@ node node_modules/expo/bin/cli export --platform android --platform ios --output
 Use a dedicated shell for these environment assignments. Exports exercise bundling. For UI acceptance check both themes, long names and emails, large system text, accessibility labels and sign-out on installed builds.
 
 ## Current verification status
+
+2026-12-09, Android LAN preview HTTP exception.
+
+- Application and test TypeScript checks passed. All 61 tests passed with Node's in-process runner using temporary TypeScript output after the sandbox blocked the TSX subprocess.
+- Expo config tests verified the Android preview origin and confirmed its absence for Android production and iOS preview. Expo's Android mods generated the one-IP exception in temporary manifest fixtures for preview and left it out of production.
+- APK and installed-device verification remain pending.
 
 2026-12-01, authorize-link deadline and login theme fallback on base revision `746ae57` plus the working tree.
 

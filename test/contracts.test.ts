@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { getConfig } from "expo/config";
 import appConfig from "../app.json";
+import easConfig from "../eas.json";
 import { test } from "node:test";
 import { RITA_CALLBACK_URI, readAuthConfig } from "../src/constants/config";
 import { ApiError, ContractError, TransportError, isExpiry } from "../src/services/auth-service";
@@ -53,6 +55,45 @@ test("public config accepts paired Expo Go links only in Android Expo Go develop
     ...env,
     EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL: "rita-id://oauth/authorize",
   }, true).authorizeUrl, config.authorizeUrl);
+});
+
+test("Android preview HTTP accepts only the origin embedded at build time", () => {
+  const previewEnv = easConfig.build.preview.android.env;
+  const previewOrigin = previewEnv.EXPO_PUBLIC_APP_BACKEND_BASE_URL;
+
+  assert.throws(() => readAuthConfig(previewEnv), /Release builds require HTTPS/);
+  assert.deepEqual(readAuthConfig(previewEnv, false, false, previewOrigin), {
+    backendOrigin: previewOrigin,
+    authorizeUrl: config.authorizeUrl,
+    callbackUri: config.callbackUri,
+  });
+  for (const value of [
+    "http://172.16.6.210:3005",
+    "http://172.16.6.209:3006",
+    previewOrigin + "/api",
+    previewOrigin + "?test=1",
+    "[" + previewOrigin + "](" + previewOrigin + ")",
+  ]) {
+    assert.throws(() => readAuthConfig({ ...previewEnv, EXPO_PUBLIC_APP_BACKEND_BASE_URL: value }, false, false, previewOrigin));
+  }
+});
+
+test("Expo embeds the HTTP exception only for the opted-in Android preview build", (t) => {
+  const previewEnv = easConfig.build.preview.android.env;
+  const buildEnv = { ...previewEnv, EAS_BUILD_PROFILE: "preview", EAS_BUILD_PLATFORM: "android" };
+  t.mock.property(process, "env", buildEnv);
+  const resolveConfig = () => getConfig(process.cwd(), { isPublicConfig: true }).exp;
+
+  assert.equal(resolveConfig().extra?.androidPreviewHttpOrigin, previewEnv.EXPO_PUBLIC_APP_BACKEND_BASE_URL);
+  for (const override of [
+    { EAS_BUILD_PROFILE: "production" },
+    { EAS_BUILD_PLATFORM: "ios" },
+    { RITA_ANDROID_PREVIEW_HTTP: undefined },
+    { EXPO_PUBLIC_APP_BACKEND_BASE_URL: "http://172.16.6.210:3005" },
+  ]) {
+    process.env = { ...buildEnv, ...override };
+    assert.equal(resolveConfig().extra?.androidPreviewHttpOrigin, undefined);
+  }
 });
 
 test("a mixed native and Expo Go pair raises a URI configuration error even outside Expo Go", () => {

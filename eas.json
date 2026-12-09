@@ -1,0 +1,31 @@
+{
+  "cli": {
+    "version": ">= 28.2.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal"
+    },
+    "preview": {
+      "environment": "preview",
+      "developmentClient": false,
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk",
+        "env": {
+          "EXPO_PUBLIC_APP_BACKEND_BASE_URL": "http://172.16.6.209:3005",
+          "EXPO_PUBLIC_RITA_APP_AUTHORIZE_URL": "rita-id://oauth/authorize",
+          "EXPO_PUBLIC_RITA_CALLBACK_URI": "rita-partner-demo://redirect"
+        }
+      }
+    },
+    "production": {
+      "autoIncrement": true
+    }
+  },
+  "submit": {
+    "production": {}
+  }
+}
